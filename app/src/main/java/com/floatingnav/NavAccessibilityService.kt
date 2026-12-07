@@ -50,6 +50,15 @@ class NavAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private val rebuild = Runnable { recover() }
 
+    /**
+     * Runs shortly after a click outside the open buttons. Clicking the bubble itself also counts
+     * as "outside" for the button window, so it is skipped while the bubble is being pressed
+     * (the bubble's own click already closes the buttons).
+     */
+    private val closeAfterOutsideClick = Runnable {
+        if (expanded && !touchingBubble && !dragging) collapse()
+    }
+
     private var windowManager: WindowManager? = null
     private var root: LinearLayout? = null
     private var bubble: ImageView? = null
@@ -68,6 +77,8 @@ class NavAccessibilityService : AccessibilityService() {
     private var btnPx = 0
     private var speed = 1f
     private var autoClose = false
+    private var outsideClose = true
+    private var touchingBubble = false
     private var breathe = true
     private var remember = true
     private var theme: Theme = Themes.get(0)
@@ -191,6 +202,7 @@ class NavAccessibilityService : AccessibilityService() {
         btnPx = minOf(dp(p.getInt(Prefs.BTN, Prefs.DEF_BTN).coerceIn(28, 64)), bs - dp(8))
         speed = p.getInt(Prefs.SPEED, Prefs.DEF_SPEED).coerceIn(40, 250) / 100f
         autoClose = p.getBoolean(Prefs.AUTO_CLOSE, false)
+        outsideClose = p.getBoolean(Prefs.OUTSIDE_CLOSE, true)
         breathe = p.getBoolean(Prefs.BREATHE, true)
         remember = p.getBoolean(Prefs.REMEMBER, true)
         theme = Themes.get(p.getInt(Prefs.THEME, 0))
@@ -330,6 +342,15 @@ class NavAccessibilityService : AccessibilityService() {
             clipToPadding = false
             clipChildren = false
             addView(panelView)
+            // Android reports clicks outside this window as ACTION_OUTSIDE.
+            setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_OUTSIDE && outsideClose) {
+                    val serviceHandler = this@NavAccessibilityService.handler
+                    serviceHandler.removeCallbacks(closeAfterOutsideClick)
+                    serviceHandler.postDelayed(closeAfterOutsideClick, 80)
+                }
+                false
+            }
         }
 
         dockRight = remember && prefs.getBoolean(Prefs.DOCK_RIGHT, false)
@@ -380,6 +401,8 @@ class NavAccessibilityService : AccessibilityService() {
     }
 
     private fun removeOverlay() {
+        handler.removeCallbacks(closeAfterOutsideClick)
+        touchingBubble = false
         mover?.cancel()
         mover = null
         idle?.cancel()
@@ -482,7 +505,8 @@ class NavAccessibilityService : AccessibilityService() {
             width,
             windowSize(),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            overlayFlags(),
+            overlayFlags() or
+                (if (outsideClose) WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH else 0),
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START }.also { panelLp = it }
         plp.width = width
@@ -733,6 +757,8 @@ class NavAccessibilityService : AccessibilityService() {
             val lp = params ?: return false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    touchingBubble = true
+                    handler.removeCallbacks(closeAfterOutsideClick)
                     downX = event.rawX
                     downY = event.rawY
                     moved = false
@@ -760,12 +786,15 @@ class NavAccessibilityService : AccessibilityService() {
                 MotionEvent.ACTION_UP -> {
                     val wasMoved = moved
                     moved = false
+                    touchingBubble = false
+                    handler.removeCallbacks(closeAfterOutsideClick)
                     if (wasMoved) endDrag() else toggle()
                     return true
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     val wasMoved = moved
                     moved = false
+                    touchingBubble = false
                     if (wasMoved) endDrag()
                     return true
                 }

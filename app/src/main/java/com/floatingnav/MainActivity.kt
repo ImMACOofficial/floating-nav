@@ -207,6 +207,7 @@ class MainActivity : Activity() {
         val card = card()
         card.addView(sectionTitle("Behaviour"))
         card.addView(slider("Animation speed", Prefs.SPEED, 50, 200, Prefs.DEF_SPEED, " %"))
+        card.addView(toggleRow("Close the buttons when I click outside", Prefs.OUTSIDE_CLOSE, true))
         card.addView(toggleRow("Close the buttons after pressing one", Prefs.AUTO_CLOSE, false))
         card.addView(toggleRow("Gentle breathing animation", Prefs.BREATHE, true))
         card.addView(toggleRow("Remember where I put the bubble", Prefs.REMEMBER, true))

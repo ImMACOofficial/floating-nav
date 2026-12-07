@@ -32,6 +32,7 @@ object Prefs {
     // Behaviour
     const val SPEED = "speed"        // animation speed in percent (100 = normal)
     const val AUTO_CLOSE = "auto_close"
+    const val OUTSIDE_CLOSE = "outside_close"
     const val BREATHE = "breathe"
     const val REMEMBER = "remember"
 
