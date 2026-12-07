@@ -37,11 +37,12 @@ import kotlin.math.abs
  * Click it (mouse or touch) and a pill of icon buttons flows out sideways.
  * Drag the bubble to move it; it snaps to the nearest edge.
  *
- * Everything about the look (size, how far it hides, colours, opacity, speed) and which buttons
- * are shown comes from the settings in the app (see [Prefs]).
- *
- * The overlay window is always given an explicit size, and its size and position are changed in
- * ONE update, so the bubble never jumps sideways while opening or closing.
+ * Two overlay windows are used so that no window is ever resized (resizing was what made the
+ * bubble jump sideways):
+ *  - the BUBBLE window: always the same size, only ever moved;
+ *  - the PANEL window: created when the buttons open, removed when they close.
+ * Both have a little extra room around their content so the breathing/overshoot animations are
+ * never clipped flat at the window edge.
  */
 class NavAccessibilityService : AccessibilityService() {
 
@@ -52,12 +53,15 @@ class NavAccessibilityService : AccessibilityService() {
     private var root: LinearLayout? = null
     private var bubble: ImageView? = null
     private var panel: LinearLayout? = null
+    private var panelRoot: LinearLayout? = null
+    private var panelLp: WindowManager.LayoutParams? = null
+    private var panelAttached = false
     private val buttons = mutableListOf<ImageView>()
-    private val buttonKeys = mutableListOf<String>()
     private var params: WindowManager.LayoutParams? = null
 
     // Settings snapshot, read when the bubble is built.
     private var bs = 0                 // bubble size in px
+    private var pad = 0                // room around the bubble inside its window, in px
     private var hiddenPct = Prefs.DEF_HIDDEN
     private var restAlpha = 0.85f
     private var btnPx = 0
@@ -162,16 +166,25 @@ class NavAccessibilityService : AccessibilityService() {
 
     private fun hiddenPx(): Int = bs * hiddenPct / 100
 
-    /** Window x when the bubble rests: part of it is off the left or right edge. */
-    private fun restX(): Int = if (dockRight) screenW() - bs + hiddenPx() else -hiddenPx()
+    /** Size of the bubble window: the bubble plus room all around it. */
+    private fun windowSize(): Int = bs + 2 * pad
 
-    private fun clampY(y: Int): Int = y.coerceIn(0, maxOf(0, screenH() - bs))
+    /** Window x when the bubble rests: part of the bubble is off the left or right edge. */
+    private fun restX(): Int =
+        (if (dockRight) screenW() - bs + hiddenPx() else -hiddenPx()) - pad
+
+    /** Window x when the bubble is fully on screen. */
+    private fun fullX(): Int = (if (dockRight) screenW() - bs else 0) - pad
+
+    /** Window y limits so the bubble itself stays on screen. */
+    private fun clampY(y: Int): Int = y.coerceIn(-pad, maxOf(-pad, screenH() - bs - pad))
 
     private fun unspecified(): Int = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
 
     private fun loadConfig() {
         val p = Prefs.of(this)
         bs = dp(p.getInt(Prefs.SIZE, Prefs.DEF_SIZE).coerceIn(36, 96))
+        pad = dp(8)
         hiddenPct = p.getInt(Prefs.HIDDEN, Prefs.DEF_HIDDEN).coerceIn(0, 80)
         restAlpha = p.getInt(Prefs.OPACITY, Prefs.DEF_OPACITY).coerceIn(20, 100) / 100f
         btnPx = minOf(dp(p.getInt(Prefs.BTN, Prefs.DEF_BTN).coerceIn(28, 64)), bs - dp(8))
@@ -181,6 +194,11 @@ class NavAccessibilityService : AccessibilityService() {
         remember = p.getBoolean(Prefs.REMEMBER, true)
         theme = Themes.get(p.getInt(Prefs.THEME, 0))
     }
+
+    private fun overlayFlags(): Int =
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
 
     private fun applyLayout() {
         val view = root ?: return
@@ -192,7 +210,7 @@ class NavAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Smoothly moves the overlay window. Only one move runs at a time. */
+    /** Smoothly moves the bubble window. Only one move runs at a time. */
     private fun moveWindowTo(
         toX: Int,
         toY: Int,
@@ -256,8 +274,8 @@ class NavAccessibilityService : AccessibilityService() {
 
         val bubbleView = ImageView(this).apply {
             setImageResource(R.drawable.ic_menu)
-            val pad = bs * 27 / 100
-            setPadding(pad, pad, pad, pad)
+            val inner = bs * 27 / 100
+            setPadding(inner, inner, inner, inner)
             contentDescription = "Floating navigation"
             background = GradientDrawable(GradientDrawable.Orientation.TL_BR, theme.bubble)
                 .apply { setShape(GradientDrawable.OVAL) }
@@ -268,21 +286,20 @@ class NavAccessibilityService : AccessibilityService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), 0, dp(8), 0)
-            visibility = View.GONE
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, theme.panel)
                 .apply { setCornerRadius(bs / 2f) }
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, bs)
         }
 
         buttons.clear()
-        buttonKeys.clear()
+        val keys = mutableListOf<String>()
         for (feature in Prefs.FEATURES) {
             if (!feature.supported || !Prefs.featureOn(prefs, feature)) continue
             val key = feature.key
             val button = ImageView(this).apply {
                 setImageResource(feature.icon)
-                val pad = btnPx * 24 / 100
-                setPadding(pad, pad, pad, pad)
+                val inner = btnPx * 24 / 100
+                setPadding(inner, inner, inner, inner)
                 contentDescription = feature.label
                 background = GradientDrawable().apply {
                     setShape(GradientDrawable.OVAL)
@@ -296,24 +313,32 @@ class NavAccessibilityService : AccessibilityService() {
             }
             panelView.addView(button)
             buttons.add(button)
-            buttonKeys.add(key)
+            keys.add(key)
         }
 
+        // Room around the bubble so it can grow (breathing) without being cut off.
         val container = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pad, pad, pad, pad)
+            clipToPadding = false
+            clipChildren = false
+            addView(bubbleView)
+        }
+
+        // Holder for the panel; it is only added to the screen while the buttons are open.
+        val holder = LinearLayout(this).apply {
+            clipToPadding = false
+            clipChildren = false
+            addView(panelView)
         }
 
         dockRight = remember && prefs.getBoolean(Prefs.DOCK_RIGHT, false)
-        val startY = if (remember) prefs.getInt(Prefs.POS_Y, dp(200)) else dp(200)
+        val savedTop = if (remember) prefs.getInt(Prefs.POS_Y, dp(200)) else dp(200)
 
         val lp = WindowManager.LayoutParams(
-            bs,
-            bs,
+            windowSize(),
+            windowSize(),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            overlayFlags(),
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -322,13 +347,15 @@ class NavAccessibilityService : AccessibilityService() {
         root = container
         bubble = bubbleView
         panel = panelView
+        panelRoot = holder
+        panelLp = null
+        panelAttached = false
         params = lp
         expanded = false
         dragging = false
 
-        arrange()
         lp.x = restX()
-        lp.y = clampY(startY)
+        lp.y = clampY(savedTop - pad)
         bubbleView.alpha = restAlpha
         bubbleView.setOnTouchListener(DragOrClickListener())
         wm.addView(container, lp)
@@ -345,6 +372,7 @@ class NavAccessibilityService : AccessibilityService() {
     private fun hideOverlay() {
         val view = root ?: return
         hiding = true
+        removePanelWindow()
         view.animate().alpha(0f).scaleX(0.6f).scaleY(0.6f).setStartDelay(0).setDuration(dur(250))
             .withEndAction { if (hiding) removeOverlay() }
             .start()
@@ -355,6 +383,7 @@ class NavAccessibilityService : AccessibilityService() {
         mover = null
         idle?.cancel()
         idle = null
+        removePanelWindow()
         root?.let { view ->
             view.animate().cancel()
             try {
@@ -366,12 +395,25 @@ class NavAccessibilityService : AccessibilityService() {
         root = null
         bubble = null
         panel = null
+        panelRoot = null
+        panelLp = null
         params = null
         buttons.clear()
-        buttonKeys.clear()
         expanded = false
         dragging = false
         hiding = false
+    }
+
+    private fun removePanelWindow() {
+        val holder = panelRoot
+        if (panelAttached && holder != null) {
+            try {
+                windowManager?.removeView(holder)
+            } catch (e: IllegalArgumentException) {
+                // Already removed.
+            }
+        }
+        panelAttached = false
     }
 
     /** If anything goes wrong while animating or dragging, rebuild the bubble instead of crashing. */
@@ -383,31 +425,6 @@ class NavAccessibilityService : AccessibilityService() {
             // Nothing more we can do; the service stays alive.
         }
     }
-
-    // ---------- layout ----------
-
-    /** The panel goes on the inner side of the bubble: right of it on the left edge, left of it on the right edge. */
-    private fun arrange() {
-        val container = root ?: return
-        val bubbleView = bubble ?: return
-        val panelView = panel ?: return
-        // Already in the right order: do nothing. Re-parenting views while a touch is being
-        // delivered to them is what used to crash the service.
-        val first: View = if (dockRight) panelView else bubbleView
-        if (container.childCount == 2 && container.getChildAt(0) === first) return
-        container.removeAllViews()
-        if (dockRight) {
-            container.addView(panelView)
-            container.addView(bubbleView)
-        } else {
-            container.addView(bubbleView)
-            container.addView(panelView)
-        }
-    }
-
-    /** Where the bubble's left edge is on screen right now, from the window position and size. */
-    private fun bubbleLeft(lp: WindowManager.LayoutParams): Int =
-        if (dockRight) lp.x + lp.width - bs else lp.x
 
     // ---------- animations ----------
 
@@ -443,24 +460,39 @@ class NavAccessibilityService : AccessibilityService() {
     private fun expand() {
         val bubbleView = bubble ?: return
         val panelView = panel ?: return
-        val container = root ?: return
+        val holder = panelRoot ?: return
         val lp = params ?: return
+        val wm = windowManager ?: return
         if (buttons.isEmpty()) return // every button is switched off in the app
-        val alreadyWide = panelView.visibility == View.VISIBLE // reopened while still closing
+        val reopening = panelAttached // reopened while it was still closing
         expanded = true
         animToken++
         stopIdle()
         mover?.cancel()
         bubbleView.animate().cancel()
-        arrange()
 
-        panelView.visibility = View.VISIBLE
-        container.measure(unspecified(), unspecified())
-        val width = container.measuredWidth
+        // Place the panel window right next to where the bubble will end up. The bubble's own
+        // window is never resized; it just slides fully on screen.
+        holder.setPadding(if (dockRight) pad else 0, pad, if (dockRight) 0 else pad, pad)
+        holder.measure(unspecified(), unspecified())
+        val width = holder.measuredWidth
+        val finalLeft = if (dockRight) screenW() - bs else 0
+        val plp = panelLp ?: WindowManager.LayoutParams(
+            width,
+            windowSize(),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            overlayFlags(),
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }.also { panelLp = it }
+        plp.width = width
+        plp.height = windowSize()
+        plp.x = if (dockRight) finalLeft - width else finalLeft + bs
+        plp.y = lp.y
+
         panelView.pivotX = if (dockRight) panelView.measuredWidth.toFloat() else 0f
-        panelView.pivotY = panelView.measuredHeight / 2f
-        panelView.animate().cancel()
-        if (!alreadyWide) {
+        panelView.pivotY = bs / 2f
+        if (!reopening) {
+            panelView.animate().cancel()
             panelView.alpha = 0f
             panelView.scaleX = 0.1f
             buttons.forEach {
@@ -469,15 +501,19 @@ class NavAccessibilityService : AccessibilityService() {
                 it.scaleY = 0f
                 it.alpha = 0f
             }
-            // The window grows to hold the panel. Size and position change in ONE update, with the
-            // bubble staying exactly where it is, so nothing jumps.
-            lp.width = width
-            lp.height = bs
-            lp.x = if (dockRight) lp.x + bs - width else lp.x
-            applyLayout()
+            wm.addView(holder, plp)
+            panelAttached = true
+        } else {
+            try {
+                wm.updateViewLayout(holder, plp)
+            } catch (e: IllegalArgumentException) {
+                // Not attached any more; it will be added the next time.
+                panelAttached = false
+            }
         }
+
         moveWindowTo(
-            toX = if (dockRight) screenW() - width else 0,
+            toX = fullX(),
             toY = lp.y,
             duration = dur(420),
             delay = 0,
@@ -533,14 +569,7 @@ class NavAccessibilityService : AccessibilityService() {
             .setInterpolator(AccelerateDecelerateInterpolator())
             .withEndAction {
                 if (token == animToken && !expanded) {
-                    // Shrink the window back to just the bubble. Size and position change in one
-                    // update with the bubble staying where it is, then it glides to the edge.
-                    val left = bubbleLeft(lp)
-                    panelView.visibility = View.GONE
-                    lp.width = bs
-                    lp.height = bs
-                    lp.x = left
-                    applyLayout()
+                    removePanelWindow()
                     moveWindowTo(restX(), lp.y, dur(420), dur(40), OvershootInterpolator(0.8f)) {
                         startIdle()
                     }
@@ -552,7 +581,6 @@ class NavAccessibilityService : AccessibilityService() {
     private fun beginDrag() {
         val bubbleView = bubble ?: return
         val panelView = panel ?: return
-        val lp = params ?: return
         dragging = true
         animToken++
         mover?.cancel()
@@ -561,34 +589,26 @@ class NavAccessibilityService : AccessibilityService() {
         panelView.animate().cancel()
         buttons.forEach { it.animate().cancel() }
 
-        // Drop the panel and carry just the bubble, starting exactly where it is now.
-        val left = bubbleLeft(lp)
+        // Drop the panel and carry just the bubble from exactly where it is.
         expanded = false
-        panelView.visibility = View.GONE
+        removePanelWindow()
         bubbleView.rotation = 0f
         bubbleView.alpha = 1f
-        lp.width = bs
-        lp.height = bs
-        lp.x = left
-        applyLayout()
     }
 
     private fun endDrag() {
         val lp = params ?: return
         val bubbleView = bubble ?: return
-        val container = root ?: return
         if (!dragging) return
 
-        dockRight = lp.x + bs / 2 > screenW() / 2
-        // Re-order the views only after the current touch has finished.
-        container.post { if (root === container) arrange() }
+        dockRight = lp.x + pad + bs / 2 > screenW() / 2
         val toY = clampY(lp.y)
         moveWindowTo(restX(), toY, dur(460), 0, OvershootInterpolator(0.8f)) {
             dragging = false
             bubbleView.animate().alpha(restAlpha).setStartDelay(0).setDuration(dur(300)).start()
             if (remember) {
                 Prefs.of(this).edit()
-                    .putInt(Prefs.POS_Y, toY)
+                    .putInt(Prefs.POS_Y, toY + pad)
                     .putBoolean(Prefs.DOCK_RIGHT, dockRight)
                     .apply()
             }
@@ -650,7 +670,7 @@ class NavAccessibilityService : AccessibilityService() {
 
     // ---------- touch ----------
 
-    /** Dragging moves the bubble; a short press without movement opens or closes the panel. */
+    /** Dragging moves the bubble; a short press without movement opens or closes the buttons. */
     private inner class DragOrClickListener : View.OnTouchListener {
         private val slop = ViewConfiguration.get(this@NavAccessibilityService).scaledTouchSlop
         private var startX = 0
@@ -691,7 +711,7 @@ class NavAccessibilityService : AccessibilityService() {
                     } else {
                         val hide = hiddenPx()
                         lp.x = (startX + (event.rawX - downX).toInt())
-                            .coerceIn(-hide, screenW() - bs + hide)
+                            .coerceIn(-hide - pad, screenW() - bs + hide - pad)
                         lp.y = clampY(startY + (event.rawY - downY).toInt())
                         applyLayout()
                     }

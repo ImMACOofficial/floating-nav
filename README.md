@@ -26,8 +26,9 @@ Pick one:
 - Copy `FloatingNav.apk` to a USB drive and open it with a file manager app on the TV.
 - Or use adb: `adb connect <tv-ip>` then `adb install FloatingNav.apk`.
 
-**Updating:** every build is signed with a different debug key, so **uninstall the old version first**
-(or `adb install -r` will fail with a signature error).
+**Updating:** every build is signed with the same key, so a new APK installs straight over the old one
+(no uninstall needed) and Android keeps your permissions. (Builds before v1.4 used a different key:
+uninstall those once, then install v1.4 or newer.)
 
 ## Turn it on
 
@@ -40,6 +41,14 @@ If your TV has no usable Accessibility screen, enable it with adb instead:
 adb shell settings put secure enabled_accessibility_services com.floatingnav/com.floatingnav.NavAccessibilityService
 adb shell settings put secure accessibility_enabled 1
 ```
+
+## "Restricted setting" message (Android 13+)
+
+Apps installed from an APK file (not the Play Store) can't use accessibility until you allow it once:
+open **Settings, Apps, Floating Nav**, tap the three dots (top right) and choose **Allow restricted settings**.
+Then switch Floating Nav on in Accessibility. This is only needed once per install; updates keep it.
+
+With adb you can do the same in one line: `adb shell appops set com.floatingnav ACCESS_RESTRICTED_SETTINGS allow`
 
 ## Notes
 
