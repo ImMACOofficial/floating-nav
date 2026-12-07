@@ -1,7 +1,15 @@
 # Floating Nav
 
-A floating bubble for Android and Android TV. Click it (with a mouse) to open
-**Back, Home, Recents, Vol + and Vol -**. Drag the bubble to move it.
+A floating bubble for Android and Android TV, made for mouse use.
+
+- The bubble rests **half-hidden on the left or right screen edge**.
+- Click it and a smoothie-coloured pill of **icon buttons slides out sideways**:
+  Back, Home, Recents, Volume down, Volume up and Power.
+- Drag the bubble anywhere; it snaps to the nearest edge with a springy motion.
+- The **Power** icon (or the "Show floating button" switch in the app) turns the bubble off.
+  Turn it back on from the Floating Nav app.
+- **Feature switches:** in the app, switch each button (Back, Home, Recent apps, Volume down, Volume up, Power) on or off.
+  Only the ones you switch on appear in the bubble.
 
 ## Get the APK
 
@@ -18,6 +26,9 @@ Pick one:
 
 - Copy `FloatingNav.apk` to a USB drive and open it with a file manager app on the TV.
 - Or use adb: `adb connect <tv-ip>` then `adb install FloatingNav.apk`.
+
+**Updating:** every build is signed with a different debug key, so **uninstall the old version first**
+(or `adb install -r` will fail with a signature error).
 
 ## Turn it on
 
