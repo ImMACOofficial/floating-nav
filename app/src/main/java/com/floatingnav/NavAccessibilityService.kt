@@ -5,12 +5,15 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
+import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.os.Build
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -27,12 +30,13 @@ import kotlin.math.abs
 
 /**
  * A floating bubble that rests half-hidden on the left or right screen edge.
- * Click it (mouse or touch) and a smoothie-coloured pill of icon buttons flows out sideways:
- * Back, Home, Recents, Volume down, Volume up and Power (turns the bubble off).
+ * Click it (mouse or touch) and a smoothie-coloured pill of icon buttons flows out sideways.
  * Drag the bubble to move it; it snaps to the nearest edge with a springy motion.
  *
+ * The half-hidden resting state is done by placing the overlay WINDOW partly off the screen
+ * (not by shifting the view inside it), so nothing gets clipped and the bubble cannot get lost.
+ *
  * Back / Home / Recents use accessibility global actions. Volume uses AudioManager.
- * The bubble can be switched on and off from the app screen or with the power icon.
  */
 class NavAccessibilityService : AccessibilityService() {
 
@@ -65,7 +69,7 @@ class NavAccessibilityService : AccessibilityService() {
     private var hiding = false
     private var animToken = 0
     private var idle: ObjectAnimator? = null
-    private var snap: ValueAnimator? = null
+    private var mover: ValueAnimator? = null
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
         if (key == KEY_ENABLED) {
@@ -120,16 +124,88 @@ class NavAccessibilityService : AccessibilityService() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun screenW(): Int = resources.displayMetrics.widthPixels
-
-    private fun screenH(): Int = resources.displayMetrics.heightPixels
-
     private fun bubbleSize(): Int = dp(56)
 
-    /** How far the bubble is pushed off the screen edge while resting (half of it). */
-    private fun restingShift(): Float = if (dockRight) bubbleSize() / 2f else -bubbleSize() / 2f
+    @Suppress("DEPRECATION")
+    private fun realMetrics(): DisplayMetrics {
+        val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager)
+        val metrics = DisplayMetrics()
+        wm.defaultDisplay.getRealMetrics(metrics)
+        return metrics
+    }
+
+    private fun screenW(): Int {
+        val wm = windowManager
+        if (wm != null && Build.VERSION.SDK_INT >= 30) return wm.currentWindowMetrics.bounds.width()
+        return realMetrics().widthPixels
+    }
+
+    private fun screenH(): Int {
+        val wm = windowManager
+        if (wm != null && Build.VERSION.SDK_INT >= 30) return wm.currentWindowMetrics.bounds.height()
+        return realMetrics().heightPixels
+    }
+
+    /** Window x when the bubble rests: half of it is off the left or right edge. */
+    private fun restX(): Int = if (dockRight) screenW() - bubbleSize() / 2 else -bubbleSize() / 2
+
+    private fun clampY(y: Int): Int = y.coerceIn(0, maxOf(0, screenH() - bubbleSize()))
 
     private fun unspecified(): Int = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+
+    private fun applyLayout() {
+        val view = root ?: return
+        val lp = params ?: return
+        try {
+            windowManager?.updateViewLayout(view, lp)
+        } catch (e: IllegalArgumentException) {
+            // The view is gone.
+        }
+    }
+
+    /** Smoothly moves the overlay window. Only one move runs at a time. */
+    private fun moveWindowTo(
+        toX: Int,
+        toY: Int,
+        duration: Long,
+        delay: Long,
+        interpolator: TimeInterpolator,
+        onEnd: (() -> Unit)? = null
+    ) {
+        val lp = params ?: return
+        val container = root ?: return
+        mover?.cancel()
+        val fromX = lp.x
+        val fromY = lp.y
+        mover = ValueAnimator.ofFloat(0f, 1f).apply {
+            this.duration = duration
+            startDelay = delay
+            this.interpolator = interpolator
+            addUpdateListener { animator ->
+                if (root !== container) return@addUpdateListener
+                val t = animator.animatedValue as Float
+                lp.x = (fromX + (toX - fromX) * t).toInt()
+                lp.y = (fromY + (toY - fromY) * t).toInt()
+                applyLayout()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (cancelled || root !== container) return
+                    lp.x = toX
+                    lp.y = toY
+                    applyLayout()
+                    onEnd?.invoke()
+                }
+            })
+            start()
+        }
+    }
 
     // ---------- overlay lifecycle ----------
 
@@ -212,7 +288,7 @@ class NavAccessibilityService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 0
+            x = -bs / 2
             y = dp(200)
         }
 
@@ -225,7 +301,7 @@ class NavAccessibilityService : AccessibilityService() {
         dragging = false
 
         arrange()
-        bubbleView.translationX = restingShift()
+        lp.y = clampY(lp.y)
         bubbleView.alpha = 0.75f
         bubbleView.setOnTouchListener(DragOrClickListener())
         wm.addView(container, lp)
@@ -248,8 +324,8 @@ class NavAccessibilityService : AccessibilityService() {
     }
 
     private fun removeOverlay() {
-        snap?.cancel()
-        snap = null
+        mover?.cancel()
+        mover = null
         idle?.cancel()
         idle = null
         root?.let { view ->
@@ -287,16 +363,6 @@ class NavAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Sizes and places the window so it hugs the docked edge in its current state. */
-    private fun layoutWindow() {
-        val container = root ?: return
-        val lp = params ?: return
-        container.measure(unspecified(), unspecified())
-        lp.x = if (dockRight) screenW() - container.measuredWidth else 0
-        lp.y = lp.y.coerceIn(0, maxOf(0, screenH() - container.measuredHeight))
-        windowManager?.updateViewLayout(container, lp)
-    }
-
     // ---------- animations ----------
 
     private fun startIdle() {
@@ -331,15 +397,19 @@ class NavAccessibilityService : AccessibilityService() {
     private fun expand() {
         val bubbleView = bubble ?: return
         val panelView = panel ?: return
+        val container = root ?: return
+        val lp = params ?: return
         if (buttons.isEmpty()) return // every feature is switched off in the app
         expanded = true
         animToken++
         stopIdle()
+        mover?.cancel()
         bubbleView.animate().cancel()
         arrange()
 
         panelView.visibility = View.VISIBLE
-        panelView.measure(unspecified(), unspecified())
+        container.measure(unspecified(), unspecified())
+        val width = container.measuredWidth
         panelView.pivotX = if (dockRight) panelView.measuredWidth.toFloat() else 0f
         panelView.pivotY = panelView.measuredHeight / 2f
         panelView.animate().cancel()
@@ -351,10 +421,23 @@ class NavAccessibilityService : AccessibilityService() {
             it.scaleY = 0f
             it.alpha = 0f
         }
-        layoutWindow()
+
+        // The window grows to hold the panel. Keep the half-hidden bubble where it is, then slide the
+        // whole thing fully on screen.
+        val bs = bubbleSize()
+        lp.x = if (dockRight) screenW() - width + bs / 2 else -bs / 2
+        lp.y = clampY(lp.y)
+        applyLayout()
+        moveWindowTo(
+            toX = if (dockRight) screenW() - width else 0,
+            toY = lp.y,
+            duration = 420,
+            delay = 0,
+            interpolator = OvershootInterpolator(1.2f)
+        )
 
         bubbleView.animate()
-            .translationX(0f).alpha(1f).rotation(if (dockRight) -90f else 90f)
+            .alpha(1f).rotation(if (dockRight) -90f else 90f)
             .setStartDelay(0).setDuration(420)
             .setInterpolator(OvershootInterpolator(1.6f))
             .start()
@@ -378,6 +461,7 @@ class NavAccessibilityService : AccessibilityService() {
     private fun collapse() {
         val bubbleView = bubble ?: return
         val panelView = panel ?: return
+        val lp = params ?: return
         expanded = false
         val token = ++animToken
 
@@ -390,94 +474,62 @@ class NavAccessibilityService : AccessibilityService() {
                 .setInterpolator(AccelerateInterpolator())
                 .start()
         }
+        bubbleView.animate()
+            .alpha(0.75f).rotation(0f)
+            .setStartDelay(120).setDuration(380)
+            .setInterpolator(OvershootInterpolator(1.3f))
+            .start()
         panelView.animate()
             .alpha(0f).scaleX(0.1f)
             .setStartDelay(120).setDuration(260)
             .setInterpolator(AccelerateDecelerateInterpolator())
             .withEndAction {
                 if (token == animToken && !expanded) {
+                    // The window shrinks back to just the bubble (it stays exactly where it is on
+                    // screen), then glides half-way off the edge.
                     panelView.visibility = View.GONE
-                    layoutWindow()
-                    startIdle()
+                    lp.x = if (dockRight) screenW() - bubbleSize() else 0
+                    applyLayout()
+                    moveWindowTo(restX(), lp.y, 420, 40, OvershootInterpolator(1.2f)) { startIdle() }
                 }
             }
-            .start()
-        bubbleView.animate()
-            .translationX(restingShift()).alpha(0.75f).rotation(0f)
-            .setStartDelay(160).setDuration(420)
-            .setInterpolator(OvershootInterpolator(1.3f))
             .start()
     }
 
     private fun beginDrag() {
         val bubbleView = bubble ?: return
         val panelView = panel ?: return
-        val container = root ?: return
         val lp = params ?: return
         dragging = true
         animToken++
-        snap?.cancel()
+        mover?.cancel()
         stopIdle()
         bubbleView.animate().cancel()
         panelView.animate().cancel()
         buttons.forEach { it.animate().cancel() }
 
-        // Take the bubble's real on-screen position, then show it fully while it is carried.
+        // Remember where the bubble really is, drop the panel, and carry the bubble from there.
         val location = IntArray(2)
         bubbleView.getLocationOnScreen(location)
         expanded = false
         panelView.visibility = View.GONE
-        bubbleView.translationX = 0f
-        bubbleView.alpha = 1f
         bubbleView.rotation = 0f
+        bubbleView.alpha = 1f
         lp.x = location[0]
-        lp.y = location[1]
-        windowManager?.updateViewLayout(container, lp)
+        applyLayout()
     }
 
     private fun endDrag() {
         val lp = params ?: return
-        val container = root ?: return
         val bubbleView = bubble ?: return
         val bs = bubbleSize()
 
         dockRight = lp.x + bs / 2 > screenW() / 2
         arrange()
-        val fromX = lp.x
-        val fromY = lp.y
-        val toX = if (dockRight) screenW() - bs else 0
-        val toY = lp.y.coerceIn(0, maxOf(0, screenH() - bs))
-
-        snap?.cancel()
-        snap = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 460
-            interpolator = OvershootInterpolator(1.4f)
-            addUpdateListener { animator ->
-                if (root !== container) return@addUpdateListener
-                val t = animator.animatedValue as Float
-                lp.x = (fromX + (toX - fromX) * t).toInt()
-                lp.y = (fromY + (toY - fromY) * t).toInt()
-                windowManager?.updateViewLayout(container, lp)
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                private var cancelled = false
-
-                override fun onAnimationCancel(animation: Animator) {
-                    cancelled = true
-                }
-
-                override fun onAnimationEnd(animation: Animator) {
-                    if (cancelled || root !== container) return
-                    dragging = false
-                    bubbleView.animate()
-                        .translationX(restingShift()).alpha(0.75f)
-                        .setStartDelay(450).setDuration(420)
-                        .setInterpolator(OvershootInterpolator(1.3f))
-                        .withEndAction { startIdle() }
-                        .start()
-                }
-            })
-            start()
+        moveWindowTo(restX(), clampY(lp.y), 460, 0, OvershootInterpolator(1.2f)) {
+            dragging = false
+            bubbleView.animate().alpha(0.75f).setStartDelay(0).setDuration(300).start()
+            startIdle()
         }
     }
 
@@ -528,10 +580,11 @@ class NavAccessibilityService : AccessibilityService() {
                             downY = event.rawY
                         }
                     } else {
-                        lp.x = startX + (event.rawX - downX).toInt()
-                        lp.y = (startY + (event.rawY - downY).toInt())
-                            .coerceIn(0, maxOf(0, screenH() - bubbleSize()))
-                        root?.let { windowManager?.updateViewLayout(it, lp) }
+                        val half = bubbleSize() / 2
+                        lp.x = (startX + (event.rawX - downX).toInt())
+                            .coerceIn(-half, screenW() - half)
+                        lp.y = clampY(startY + (event.rawY - downY).toInt())
+                        applyLayout()
                     }
                     return true
                 }
