@@ -72,12 +72,16 @@ class NavAccessibilityService : AccessibilityService() {
     private var mover: ValueAnimator? = null
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
-        if (key == KEY_ENABLED) {
-            if (prefs.getBoolean(KEY_ENABLED, true)) showOverlay() else hideOverlay()
-        } else if (key != null && key.startsWith(FEATURE_PREFIX) && prefs.getBoolean(KEY_ENABLED, true)) {
-            // A feature was switched on or off: rebuild the bubble with the new set of buttons.
-            removeOverlay()
-            showOverlay()
+        try {
+            if (key == KEY_ENABLED) {
+                if (prefs.getBoolean(KEY_ENABLED, true)) showOverlay() else hideOverlay()
+            } else if (key != null && key.startsWith(FEATURE_PREFIX) && prefs.getBoolean(KEY_ENABLED, true)) {
+                // A feature was switched on or off: rebuild the bubble with the new set of buttons.
+                removeOverlay()
+                showOverlay()
+            }
+        } catch (e: Exception) {
+            recover()
         }
     }
 
@@ -100,7 +104,14 @@ class NavAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
-        if (prefs.getBoolean(KEY_ENABLED, true)) showOverlay()
+        // Switching the accessibility service on always brings the bubble back, even if it was
+        // turned off before or the service had stopped.
+        prefs.edit().putBoolean(KEY_ENABLED, true).apply()
+        try {
+            showOverlay()
+        } catch (e: Exception) {
+            recover()
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -353,6 +364,10 @@ class NavAccessibilityService : AccessibilityService() {
         val container = root ?: return
         val bubbleView = bubble ?: return
         val panelView = panel ?: return
+        // Already in the right order: do nothing. Re-parenting views while a touch is being
+        // delivered to them is what used to crash the service.
+        val first: View = if (dockRight) panelView else bubbleView
+        if (container.childCount == 2 && container.getChildAt(0) === first) return
         container.removeAllViews()
         if (dockRight) {
             container.addView(panelView)
@@ -360,6 +375,16 @@ class NavAccessibilityService : AccessibilityService() {
         } else {
             container.addView(bubbleView)
             container.addView(panelView)
+        }
+    }
+
+    /** If anything goes wrong while animating or dragging, rebuild the bubble instead of crashing. */
+    private fun recover() {
+        try {
+            removeOverlay()
+            if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ENABLED, true)) showOverlay()
+        } catch (e: Exception) {
+            // Nothing more we can do; the service stays alive.
         }
     }
 
@@ -522,10 +547,13 @@ class NavAccessibilityService : AccessibilityService() {
     private fun endDrag() {
         val lp = params ?: return
         val bubbleView = bubble ?: return
+        val container = root ?: return
+        if (!dragging) return
         val bs = bubbleSize()
 
         dockRight = lp.x + bs / 2 > screenW() / 2
-        arrange()
+        // Re-order the views only after the current touch has finished.
+        container.post { if (root === container) arrange() }
         moveWindowTo(restX(), clampY(lp.y), 460, 0, OvershootInterpolator(1.2f)) {
             dragging = false
             bubbleView.animate().alpha(0.75f).setStartDelay(0).setDuration(300).start()
@@ -561,6 +589,16 @@ class NavAccessibilityService : AccessibilityService() {
         private var moved = false
 
         override fun onTouch(v: View, event: MotionEvent): Boolean {
+            return try {
+                handle(event)
+            } catch (e: Exception) {
+                moved = false
+                recover()
+                true
+            }
+        }
+
+        private fun handle(event: MotionEvent): Boolean {
             val lp = params ?: return false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -589,13 +627,15 @@ class NavAccessibilityService : AccessibilityService() {
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (moved) endDrag() else toggle()
+                    val wasMoved = moved
                     moved = false
+                    if (wasMoved) endDrag() else toggle()
                     return true
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    if (moved) endDrag()
+                    val wasMoved = moved
                     moved = false
+                    if (wasMoved) endDrag()
                     return true
                 }
             }

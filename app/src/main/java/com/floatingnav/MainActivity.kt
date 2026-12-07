@@ -62,6 +62,19 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean(NavAccessibilityService.KEY_ENABLED, true)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean(NavAccessibilityService.KEY_ENABLED, checked).apply()
+                if (checked && !isServiceEnabled()) {
+                    // The bubble can only show while the accessibility service is running.
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Turn Floating Nav on in Accessibility settings first (switch it off and on again if it is already on).",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    try {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    } catch (e: ActivityNotFoundException) {
+                        // No settings screen on this device; the README has the adb command.
+                    }
+                }
             }
         }
         column.addView(mainSwitch)
