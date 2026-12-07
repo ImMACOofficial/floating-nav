@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Floating Nav</string>
-    <string name="service_description">Shows a floating button with Back, Home, Recents and volume controls. The accessibility service is used only to press Back, Home and Recents. It does not read your screen.</string>
+    <string name="service_description">Shows a floating button with Back, Home, Recents, volume and D-pad controls. It is used only to press those buttons: the D-pad buttons look at which item has focus on screen so they can move it. Nothing is stored or sent anywhere.</string>
 </resources>

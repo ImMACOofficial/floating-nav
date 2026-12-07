@@ -11,8 +11,8 @@ android {
         applicationId = "com.floatingnav"
         minSdk = 21
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 6
+        versionName = "1.5"
     }
 
     // Every build is signed with the same key, so a new APK installs over the old one

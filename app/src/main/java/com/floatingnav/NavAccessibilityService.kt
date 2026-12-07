@@ -24,6 +24,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.OvershootInterpolator
@@ -624,7 +625,7 @@ class NavAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             Toast.makeText(this, "That action isn't available on this device.", Toast.LENGTH_SHORT).show()
         }
-        val repeatable = key == "volup" || key == "voldown" || key == "mute"
+        val repeatable = key == "volup" || key == "voldown" || key == "mute" || key.startsWith("dpad_")
         if (autoClose && !repeatable && key != "hide" && expanded) collapse()
     }
 
@@ -634,6 +635,11 @@ class NavAccessibilityService : AccessibilityService() {
             "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
             "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
             "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "dpad_left" -> dpad(View.FOCUS_LEFT)
+            "dpad_up" -> dpad(View.FOCUS_UP)
+            "dpad_down" -> dpad(View.FOCUS_DOWN)
+            "dpad_right" -> dpad(View.FOCUS_RIGHT)
+            "dpad_ok" -> dpadOk()
             "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
             "quicksettings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
             "screenshot" -> if (Build.VERSION.SDK_INT >= 28) performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
@@ -657,6 +663,40 @@ class NavAccessibilityService : AccessibilityService() {
             )
             "hide" -> turnOff()
         }
+    }
+
+    // ---------- D-pad ----------
+    //
+    // Android only lets the system inject real remote-control key presses. What an accessibility
+    // service can do is move the on-screen focus highlight and click the focused item, which is
+    // what a remote does in most TV apps. Apps that handle remote keys themselves (some games and
+    // video players) may not react.
+
+    private fun focusedNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+
+    private fun firstFocusable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (node.isFocusable && node.isVisibleToUser) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = firstFocusable(child)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun dpad(direction: Int) {
+        val rootNode = rootInActiveWindow ?: return
+        val current = focusedNode(rootNode)
+        // Nothing focused yet: start from the first focusable item, like a remote's first press.
+        val target = if (current != null) current.focusSearch(direction) else firstFocusable(rootNode)
+        target?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    }
+
+    private fun dpadOk() {
+        val rootNode = rootInActiveWindow ?: return
+        focusedNode(rootNode)?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     }
 
     private fun turnOff() {

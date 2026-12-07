@@ -221,7 +221,8 @@ class MainActivity : Activity() {
         parent.addView(
             label(
                 "Back, Home, Recents and the other system buttons use Android's accessibility actions. " +
-                    "This app never reads what is on your screen.",
+                    "The D-pad buttons only look at which item is focused so they can move it. " +
+                    "Nothing is stored or sent anywhere.",
                 12f, muted
             ).apply { gravity = Gravity.CENTER; setPadding(dp(8), dp(4), dp(8), 0) }
         )

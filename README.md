@@ -7,7 +7,7 @@ A floating bubble for Android and Android TV, made for mouse use.
 - Everything is adjustable in the app: **colour theme, bubble size, how much hides off the edge, opacity,
   button size, animation speed**, auto-close and more.
 - Pick the buttons you want: Back, Home, Recents, Notifications, Quick settings, Screenshot, Lock screen,
-  Power menu, Play/pause, Mute, Volume down/up, Android settings and Hide.
+  D-pad, Power menu, Play/pause, Mute, Volume down/up, Android settings and Hide.
 - The **Hide** button (or the "Show floating button" switch in the app) turns the bubble off.
 
 ## Get the APK
@@ -52,6 +52,8 @@ With adb you can do the same in one line: `adb shell appops set com.floatingnav 
 
 ## Notes
 
-- Back, Home and Recents use Android's accessibility actions. The service does not read your screen.
+- Back, Home and Recents use Android's accessibility actions.
+- **D-pad buttons** (left, up, down, right, OK) are optional. Android doesn't let apps send real remote key presses, so they move the focus highlight and click the focused item, the way a remote does in most TV apps. Apps that handle remote keys themselves (some games and video players) may not react. They only look at which item is focused; nothing is stored or sent.
+- If the D-pad buttons do nothing after updating, switch Floating Nav off and on again in Accessibility settings.
 - Volume uses the system volume control. Some TVs use fixed or HDMI-CEC volume and may ignore it.
 - Built for mouse input. Remote (D-pad) navigation of the bubble is not included yet.
