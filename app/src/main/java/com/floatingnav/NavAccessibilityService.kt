@@ -13,8 +13,12 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -29,39 +33,39 @@ import android.widget.Toast
 import kotlin.math.abs
 
 /**
- * A floating bubble that rests half-hidden on the left or right screen edge.
- * Click it (mouse or touch) and a smoothie-coloured pill of icon buttons flows out sideways.
- * Drag the bubble to move it; it snaps to the nearest edge with a springy motion.
+ * A floating bubble that rests partly hidden on the left or right screen edge.
+ * Click it (mouse or touch) and a pill of icon buttons flows out sideways.
+ * Drag the bubble to move it; it snaps to the nearest edge.
  *
- * The half-hidden resting state is done by placing the overlay WINDOW partly off the screen
- * (not by shifting the view inside it), so nothing gets clipped and the bubble cannot get lost.
+ * Everything about the look (size, how far it hides, colours, opacity, speed) and which buttons
+ * are shown comes from the settings in the app (see [Prefs]).
  *
- * Back / Home / Recents use accessibility global actions. Volume uses AudioManager.
+ * The overlay window is always given an explicit size, and its size and position are changed in
+ * ONE update, so the bubble never jumps sideways while opening or closing.
  */
 class NavAccessibilityService : AccessibilityService() {
 
-    companion object {
-        const val PREFS = "floatingnav"
-        const val KEY_ENABLED = "enabled"
-        const val FEATURE_PREFIX = "feature_"
-
-        /** key, label shown in the app. Every feature is on by default. */
-        val FEATURES = listOf(
-            "back" to "Back",
-            "home" to "Home",
-            "recents" to "Recent apps",
-            "voldown" to "Volume down",
-            "volup" to "Volume up",
-            "power" to "Power (turn the button off)"
-        )
-    }
+    private val handler = Handler(Looper.getMainLooper())
+    private val rebuild = Runnable { recover() }
 
     private var windowManager: WindowManager? = null
     private var root: LinearLayout? = null
     private var bubble: ImageView? = null
     private var panel: LinearLayout? = null
     private val buttons = mutableListOf<ImageView>()
+    private val buttonKeys = mutableListOf<String>()
     private var params: WindowManager.LayoutParams? = null
+
+    // Settings snapshot, read when the bubble is built.
+    private var bs = 0                 // bubble size in px
+    private var hiddenPct = Prefs.DEF_HIDDEN
+    private var restAlpha = 0.85f
+    private var btnPx = 0
+    private var speed = 1f
+    private var autoClose = false
+    private var breathe = true
+    private var remember = true
+    private var theme: Theme = Themes.get(0)
 
     private var expanded = false
     private var dockRight = false
@@ -73,20 +77,17 @@ class NavAccessibilityService : AccessibilityService() {
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
         try {
-            if (key == KEY_ENABLED) {
-                if (prefs.getBoolean(KEY_ENABLED, true)) showOverlay() else hideOverlay()
-            } else if (key != null && key.startsWith(FEATURE_PREFIX) && prefs.getBoolean(KEY_ENABLED, true)) {
-                // A feature was switched on or off: rebuild the bubble with the new set of buttons.
-                removeOverlay()
-                showOverlay()
+            if (key == Prefs.ENABLED) {
+                if (prefs.getBoolean(Prefs.ENABLED, true)) showOverlay() else hideOverlay()
+            } else if ((key == null || key !in Prefs.QUIET_KEYS) && prefs.getBoolean(Prefs.ENABLED, true)) {
+                // A setting changed: rebuild once things settle (sliders fire many times).
+                handler.removeCallbacks(rebuild)
+                handler.postDelayed(rebuild, 250)
             }
         } catch (e: Exception) {
             recover()
         }
     }
-
-    private fun featureOn(key: String): Boolean =
-        getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(FEATURE_PREFIX + key, true)
 
     private val pressFeedback = View.OnTouchListener { v, e ->
         when (e.actionMasked) {
@@ -94,7 +95,7 @@ class NavAccessibilityService : AccessibilityService() {
                 v.animate().scaleX(0.8f).scaleY(0.8f).setStartDelay(0).setDuration(90)
                     .setInterpolator(AccelerateDecelerateInterpolator()).start()
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                v.animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(300)
+                v.animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(dur(300))
                     .setInterpolator(OvershootInterpolator(3f)).start()
         }
         false
@@ -102,11 +103,10 @@ class NavAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val prefs = Prefs.of(this)
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
-        // Switching the accessibility service on always brings the bubble back, even if it was
-        // turned off before or the service had stopped.
-        prefs.edit().putBoolean(KEY_ENABLED, true).apply()
+        // Switching the accessibility service on always brings the bubble back.
+        prefs.edit().putBoolean(Prefs.ENABLED, true).apply()
         try {
             showOverlay()
         } catch (e: Exception) {
@@ -121,12 +121,14 @@ class NavAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onUnbind(intent: Intent?): Boolean {
-        getSharedPreferences(PREFS, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(prefListener)
+        handler.removeCallbacks(rebuild)
+        Prefs.of(this).unregisterOnSharedPreferenceChangeListener(prefListener)
         removeOverlay()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(rebuild)
         removeOverlay()
         super.onDestroy()
     }
@@ -135,7 +137,8 @@ class NavAccessibilityService : AccessibilityService() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun bubbleSize(): Int = dp(56)
+    /** Animation duration scaled by the speed setting. */
+    private fun dur(ms: Long): Long = (ms / speed).toLong().coerceAtLeast(1L)
 
     @Suppress("DEPRECATION")
     private fun realMetrics(): DisplayMetrics {
@@ -157,12 +160,27 @@ class NavAccessibilityService : AccessibilityService() {
         return realMetrics().heightPixels
     }
 
-    /** Window x when the bubble rests: half of it is off the left or right edge. */
-    private fun restX(): Int = if (dockRight) screenW() - bubbleSize() / 2 else -bubbleSize() / 2
+    private fun hiddenPx(): Int = bs * hiddenPct / 100
 
-    private fun clampY(y: Int): Int = y.coerceIn(0, maxOf(0, screenH() - bubbleSize()))
+    /** Window x when the bubble rests: part of it is off the left or right edge. */
+    private fun restX(): Int = if (dockRight) screenW() - bs + hiddenPx() else -hiddenPx()
+
+    private fun clampY(y: Int): Int = y.coerceIn(0, maxOf(0, screenH() - bs))
 
     private fun unspecified(): Int = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+
+    private fun loadConfig() {
+        val p = Prefs.of(this)
+        bs = dp(p.getInt(Prefs.SIZE, Prefs.DEF_SIZE).coerceIn(36, 96))
+        hiddenPct = p.getInt(Prefs.HIDDEN, Prefs.DEF_HIDDEN).coerceIn(0, 80)
+        restAlpha = p.getInt(Prefs.OPACITY, Prefs.DEF_OPACITY).coerceIn(20, 100) / 100f
+        btnPx = minOf(dp(p.getInt(Prefs.BTN, Prefs.DEF_BTN).coerceIn(28, 64)), bs - dp(8))
+        speed = p.getInt(Prefs.SPEED, Prefs.DEF_SPEED).coerceIn(40, 250) / 100f
+        autoClose = p.getBoolean(Prefs.AUTO_CLOSE, false)
+        breathe = p.getBoolean(Prefs.BREATHE, true)
+        remember = p.getBoolean(Prefs.REMEMBER, true)
+        theme = Themes.get(p.getInt(Prefs.THEME, 0))
+    }
 
     private fun applyLayout() {
         val view = root ?: return
@@ -233,65 +251,65 @@ class NavAccessibilityService : AccessibilityService() {
 
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         windowManager = wm
-        val bs = bubbleSize()
+        loadConfig()
+        val prefs = Prefs.of(this)
 
         val bubbleView = ImageView(this).apply {
             setImageResource(R.drawable.ic_menu)
-            setPadding(dp(15), dp(15), dp(15), dp(15))
+            val pad = bs * 27 / 100
+            setPadding(pad, pad, pad, pad)
             contentDescription = "Floating navigation"
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xFFFF5E9C.toInt(), 0xFFFF9A62.toInt())
-            ).apply { setShape(GradientDrawable.OVAL) }
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, theme.bubble)
+                .apply { setShape(GradientDrawable.OVAL) }
             layoutParams = LinearLayout.LayoutParams(bs, bs)
         }
 
         val panelView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(8), 0, dp(8), 0)
             visibility = View.GONE
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(0xF2FF7EB3.toInt(), 0xF2FF9F6B.toInt(), 0xF2B58CFF.toInt())
-            ).apply { setCornerRadius(dp(40).toFloat()) }
+            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, theme.panel)
+                .apply { setCornerRadius(bs / 2f) }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, bs)
         }
 
         buttons.clear()
-        fun addButton(key: String, icon: Int, description: String, action: () -> Unit) {
-            if (!featureOn(key)) return
+        buttonKeys.clear()
+        for (feature in Prefs.FEATURES) {
+            if (!feature.supported || !Prefs.featureOn(prefs, feature)) continue
+            val key = feature.key
             val button = ImageView(this).apply {
-                setImageResource(icon)
-                setPadding(dp(9), dp(9), dp(9), dp(9))
-                contentDescription = description
+                setImageResource(feature.icon)
+                val pad = btnPx * 24 / 100
+                setPadding(pad, pad, pad, pad)
+                contentDescription = feature.label
                 background = GradientDrawable().apply {
                     setShape(GradientDrawable.OVAL)
                     setColor(0x33FFFFFF)
                 }
-                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                layoutParams = LinearLayout.LayoutParams(btnPx, btnPx).apply {
                     setMargins(dp(3), 0, dp(3), 0)
                 }
-                setOnClickListener { action() }
+                setOnClickListener { onButton(key) }
                 setOnTouchListener(pressFeedback)
             }
             panelView.addView(button)
             buttons.add(button)
+            buttonKeys.add(key)
         }
-        addButton("back", R.drawable.ic_back, "Back") { performGlobalAction(GLOBAL_ACTION_BACK) }
-        addButton("home", R.drawable.ic_home, "Home") { performGlobalAction(GLOBAL_ACTION_HOME) }
-        addButton("recents", R.drawable.ic_recents, "Recent apps") { performGlobalAction(GLOBAL_ACTION_RECENTS) }
-        addButton("voldown", R.drawable.ic_vol_down, "Volume down") { changeVolume(AudioManager.ADJUST_LOWER) }
-        addButton("volup", R.drawable.ic_vol_up, "Volume up") { changeVolume(AudioManager.ADJUST_RAISE) }
-        addButton("power", R.drawable.ic_power, "Turn off") { turnOff() }
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        dockRight = remember && prefs.getBoolean(Prefs.DOCK_RIGHT, false)
+        val startY = if (remember) prefs.getInt(Prefs.POS_Y, dp(200)) else dp(200)
+
         val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            bs,
+            bs,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -299,8 +317,6 @@ class NavAccessibilityService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = -bs / 2
-            y = dp(200)
         }
 
         root = container
@@ -308,19 +324,19 @@ class NavAccessibilityService : AccessibilityService() {
         panel = panelView
         params = lp
         expanded = false
-        dockRight = false
         dragging = false
 
         arrange()
-        lp.y = clampY(lp.y)
-        bubbleView.alpha = 0.75f
+        lp.x = restX()
+        lp.y = clampY(startY)
+        bubbleView.alpha = restAlpha
         bubbleView.setOnTouchListener(DragOrClickListener())
         wm.addView(container, lp)
 
         // Pop in with a springy overshoot, then start the gentle idle "breathing".
         bubbleView.scaleX = 0f
         bubbleView.scaleY = 0f
-        bubbleView.animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(450)
+        bubbleView.animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(dur(450))
             .setInterpolator(OvershootInterpolator(2.2f))
             .withEndAction { startIdle() }
             .start()
@@ -329,7 +345,7 @@ class NavAccessibilityService : AccessibilityService() {
     private fun hideOverlay() {
         val view = root ?: return
         hiding = true
-        view.animate().alpha(0f).scaleX(0.6f).scaleY(0.6f).setStartDelay(0).setDuration(250)
+        view.animate().alpha(0f).scaleX(0.6f).scaleY(0.6f).setStartDelay(0).setDuration(dur(250))
             .withEndAction { if (hiding) removeOverlay() }
             .start()
     }
@@ -352,9 +368,20 @@ class NavAccessibilityService : AccessibilityService() {
         panel = null
         params = null
         buttons.clear()
+        buttonKeys.clear()
         expanded = false
         dragging = false
         hiding = false
+    }
+
+    /** If anything goes wrong while animating or dragging, rebuild the bubble instead of crashing. */
+    private fun recover() {
+        try {
+            removeOverlay()
+            if (Prefs.of(this).getBoolean(Prefs.ENABLED, true)) showOverlay()
+        } catch (e: Exception) {
+            // Nothing more we can do; the service stays alive.
+        }
     }
 
     // ---------- layout ----------
@@ -378,28 +405,22 @@ class NavAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** If anything goes wrong while animating or dragging, rebuild the bubble instead of crashing. */
-    private fun recover() {
-        try {
-            removeOverlay()
-            if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ENABLED, true)) showOverlay()
-        } catch (e: Exception) {
-            // Nothing more we can do; the service stays alive.
-        }
-    }
+    /** Where the bubble's left edge is on screen right now, from the window position and size. */
+    private fun bubbleLeft(lp: WindowManager.LayoutParams): Int =
+        if (dockRight) lp.x + lp.width - bs else lp.x
 
     // ---------- animations ----------
 
     private fun startIdle() {
         val view = bubble ?: return
-        if (expanded || dragging) return
+        if (!breathe || expanded || dragging) return
         idle?.cancel()
         idle = ObjectAnimator.ofPropertyValuesHolder(
             view,
             PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.07f),
             PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.07f)
         ).apply {
-            duration = 1700
+            duration = dur(1700)
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.REVERSE
             start()
@@ -424,7 +445,8 @@ class NavAccessibilityService : AccessibilityService() {
         val panelView = panel ?: return
         val container = root ?: return
         val lp = params ?: return
-        if (buttons.isEmpty()) return // every feature is switched off in the app
+        if (buttons.isEmpty()) return // every button is switched off in the app
+        val alreadyWide = panelView.visibility == View.VISIBLE // reopened while still closing
         expanded = true
         animToken++
         stopIdle()
@@ -438,38 +460,39 @@ class NavAccessibilityService : AccessibilityService() {
         panelView.pivotX = if (dockRight) panelView.measuredWidth.toFloat() else 0f
         panelView.pivotY = panelView.measuredHeight / 2f
         panelView.animate().cancel()
-        panelView.alpha = 0f
-        panelView.scaleX = 0.1f
-        buttons.forEach {
-            it.animate().cancel()
-            it.scaleX = 0f
-            it.scaleY = 0f
-            it.alpha = 0f
+        if (!alreadyWide) {
+            panelView.alpha = 0f
+            panelView.scaleX = 0.1f
+            buttons.forEach {
+                it.animate().cancel()
+                it.scaleX = 0f
+                it.scaleY = 0f
+                it.alpha = 0f
+            }
+            // The window grows to hold the panel. Size and position change in ONE update, with the
+            // bubble staying exactly where it is, so nothing jumps.
+            lp.width = width
+            lp.height = bs
+            lp.x = if (dockRight) lp.x + bs - width else lp.x
+            applyLayout()
         }
-
-        // The window grows to hold the panel. Keep the half-hidden bubble where it is, then slide the
-        // whole thing fully on screen.
-        val bs = bubbleSize()
-        lp.x = if (dockRight) screenW() - width + bs / 2 else -bs / 2
-        lp.y = clampY(lp.y)
-        applyLayout()
         moveWindowTo(
             toX = if (dockRight) screenW() - width else 0,
             toY = lp.y,
-            duration = 420,
+            duration = dur(420),
             delay = 0,
-            interpolator = OvershootInterpolator(1.2f)
+            interpolator = OvershootInterpolator(0.8f)
         )
 
         bubbleView.animate()
             .alpha(1f).rotation(if (dockRight) -90f else 90f)
-            .setStartDelay(0).setDuration(420)
-            .setInterpolator(OvershootInterpolator(1.6f))
+            .setStartDelay(0).setDuration(dur(420))
+            .setInterpolator(OvershootInterpolator(1.4f))
             .start()
         panelView.animate()
             .alpha(1f).scaleX(1f)
-            .setStartDelay(0).setDuration(450)
-            .setInterpolator(OvershootInterpolator(1.15f))
+            .setStartDelay(0).setDuration(dur(450))
+            .setInterpolator(OvershootInterpolator(1.0f))
             .start()
 
         val count = buttons.size
@@ -477,8 +500,8 @@ class NavAccessibilityService : AccessibilityService() {
             val order = if (dockRight) count - 1 - index else index
             button.animate()
                 .scaleX(1f).scaleY(1f).alpha(1f)
-                .setStartDelay(80L + order * 45L).setDuration(380)
-                .setInterpolator(OvershootInterpolator(2.6f))
+                .setStartDelay(dur(80L + order * 45L)).setDuration(dur(380))
+                .setInterpolator(OvershootInterpolator(2.4f))
                 .start()
         }
     }
@@ -495,27 +518,32 @@ class NavAccessibilityService : AccessibilityService() {
             val order = if (dockRight) index else count - 1 - index
             button.animate()
                 .scaleX(0f).scaleY(0f).alpha(0f)
-                .setStartDelay(order * 30L).setDuration(200)
+                .setStartDelay(dur(order * 30L)).setDuration(dur(200))
                 .setInterpolator(AccelerateInterpolator())
                 .start()
         }
         bubbleView.animate()
-            .alpha(0.75f).rotation(0f)
-            .setStartDelay(120).setDuration(380)
-            .setInterpolator(OvershootInterpolator(1.3f))
+            .alpha(restAlpha).rotation(0f)
+            .setStartDelay(dur(120)).setDuration(dur(380))
+            .setInterpolator(OvershootInterpolator(1.2f))
             .start()
         panelView.animate()
             .alpha(0f).scaleX(0.1f)
-            .setStartDelay(120).setDuration(260)
+            .setStartDelay(dur(120)).setDuration(dur(260))
             .setInterpolator(AccelerateDecelerateInterpolator())
             .withEndAction {
                 if (token == animToken && !expanded) {
-                    // The window shrinks back to just the bubble (it stays exactly where it is on
-                    // screen), then glides half-way off the edge.
+                    // Shrink the window back to just the bubble. Size and position change in one
+                    // update with the bubble staying where it is, then it glides to the edge.
+                    val left = bubbleLeft(lp)
                     panelView.visibility = View.GONE
-                    lp.x = if (dockRight) screenW() - bubbleSize() else 0
+                    lp.width = bs
+                    lp.height = bs
+                    lp.x = left
                     applyLayout()
-                    moveWindowTo(restX(), lp.y, 420, 40, OvershootInterpolator(1.2f)) { startIdle() }
+                    moveWindowTo(restX(), lp.y, dur(420), dur(40), OvershootInterpolator(0.8f)) {
+                        startIdle()
+                    }
                 }
             }
             .start()
@@ -533,14 +561,15 @@ class NavAccessibilityService : AccessibilityService() {
         panelView.animate().cancel()
         buttons.forEach { it.animate().cancel() }
 
-        // Remember where the bubble really is, drop the panel, and carry the bubble from there.
-        val location = IntArray(2)
-        bubbleView.getLocationOnScreen(location)
+        // Drop the panel and carry just the bubble, starting exactly where it is now.
+        val left = bubbleLeft(lp)
         expanded = false
         panelView.visibility = View.GONE
         bubbleView.rotation = 0f
         bubbleView.alpha = 1f
-        lp.x = location[0]
+        lp.width = bs
+        lp.height = bs
+        lp.x = left
         applyLayout()
     }
 
@@ -549,27 +578,69 @@ class NavAccessibilityService : AccessibilityService() {
         val bubbleView = bubble ?: return
         val container = root ?: return
         if (!dragging) return
-        val bs = bubbleSize()
 
         dockRight = lp.x + bs / 2 > screenW() / 2
         // Re-order the views only after the current touch has finished.
         container.post { if (root === container) arrange() }
-        moveWindowTo(restX(), clampY(lp.y), 460, 0, OvershootInterpolator(1.2f)) {
+        val toY = clampY(lp.y)
+        moveWindowTo(restX(), toY, dur(460), 0, OvershootInterpolator(0.8f)) {
             dragging = false
-            bubbleView.animate().alpha(0.75f).setStartDelay(0).setDuration(300).start()
+            bubbleView.animate().alpha(restAlpha).setStartDelay(0).setDuration(dur(300)).start()
+            if (remember) {
+                Prefs.of(this).edit()
+                    .putInt(Prefs.POS_Y, toY)
+                    .putBoolean(Prefs.DOCK_RIGHT, dockRight)
+                    .apply()
+            }
             startIdle()
         }
     }
 
     // ---------- actions ----------
 
-    private fun changeVolume(direction: Int) {
+    private fun onButton(key: String) {
+        try {
+            perform(key)
+        } catch (e: Exception) {
+            Toast.makeText(this, "That action isn't available on this device.", Toast.LENGTH_SHORT).show()
+        }
+        val repeatable = key == "volup" || key == "voldown" || key == "mute"
+        if (autoClose && !repeatable && key != "hide" && expanded) collapse()
+    }
+
+    private fun perform(key: String) {
         val audio = getSystemService(AUDIO_SERVICE) as AudioManager
-        audio.adjustVolume(direction, AudioManager.FLAG_SHOW_UI)
+        when (key) {
+            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+            "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            "quicksettings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            "screenshot" -> if (Build.VERSION.SDK_INT >= 28) performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+            "lock" -> if (Build.VERSION.SDK_INT >= 28) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+            "powermenu" -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+            "voldown" -> audio.adjustVolume(AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            "volup" -> audio.adjustVolume(AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+            "mute" -> {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    audio.adjustVolume(AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                } else {
+                    audio.adjustVolume(AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                }
+            }
+            "playpause" -> {
+                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+            }
+            "settings" -> startActivity(
+                Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            "hide" -> turnOff()
+        }
     }
 
     private fun turnOff() {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ENABLED, false).apply()
+        Prefs.of(this).edit().putBoolean(Prefs.ENABLED, false).apply()
         Toast.makeText(
             this,
             "Floating button is off. Turn it back on in the Floating Nav app.",
@@ -618,9 +689,9 @@ class NavAccessibilityService : AccessibilityService() {
                             downY = event.rawY
                         }
                     } else {
-                        val half = bubbleSize() / 2
+                        val hide = hiddenPx()
                         lp.x = (startX + (event.rawX - downX).toInt())
-                            .coerceIn(-half, screenW() - half)
+                            .coerceIn(-hide, screenW() - bs + hide)
                         lp.y = clampY(startY + (event.rawY - downY).toInt())
                         applyLayout()
                     }

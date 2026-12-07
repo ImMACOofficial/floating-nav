@@ -4,135 +4,357 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.Settings
-import android.widget.Button
+import android.view.Gravity
+import android.view.View
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
 
-    private lateinit var status: TextView
+    private lateinit var prefs: SharedPreferences
+    private lateinit var statusText: TextView
+    private lateinit var statusDot: View
     private lateinit var mainSwitch: Switch
-    private val featureSwitches = mutableMapOf<String, Switch>()
+    private val swatches = mutableListOf<View>()
+
+    private val bg = 0xFF0E1016.toInt()
+    private val cardColor = 0xFF1A1D28.toInt()
+    private val muted = 0xFF9AA3B5.toInt()
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        prefs = Prefs.of(this)
 
-        val pad = (32 * resources.displayMetrics.density).toInt()
-        val prefs = getSharedPreferences(NavAccessibilityService.PREFS, MODE_PRIVATE)
-        val column = LinearLayout(this).apply {
+        val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
+            setPadding(dp(20), dp(24), dp(20), dp(32))
         }
 
-        fun text(content: String, size: Float, bold: Boolean = false) = TextView(this).apply {
-            text = content
-            textSize = size
-            setTextColor(Color.WHITE)
-            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(0, 0, 0, pad / 2)
-        }
-
-        column.addView(text("Floating Nav", 28f, bold = true))
-        column.addView(
-            text(
-                "A floating button with icon controls, made to be clicked with a mouse.\n\n" +
-                    "1. Tap the button below to open Accessibility settings.\n" +
-                    "2. Find \"Floating Nav\" and turn it on.\n" +
-                    "3. A bubble rests half-hidden on the screen edge. " +
-                    "Click it and the buttons slide out sideways. " +
-                    "Drag the bubble to move it; it snaps to the nearest edge.",
-                18f
-            )
-        )
-
-        status = text("", 20f, bold = true)
-        column.addView(status)
-
-        mainSwitch = Switch(this).apply {
-            text = "Show floating button"
-            textSize = 20f
-            setTextColor(Color.WHITE)
-            setPadding(0, pad / 2, 0, pad / 2)
-            isChecked = prefs.getBoolean(NavAccessibilityService.KEY_ENABLED, true)
-            setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean(NavAccessibilityService.KEY_ENABLED, checked).apply()
-                if (checked && !isServiceEnabled()) {
-                    // The bubble can only show while the accessibility service is running.
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Turn Floating Nav on in Accessibility settings first (switch it off and on again if it is already on).",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    try {
-                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    } catch (e: ActivityNotFoundException) {
-                        // No settings screen on this device; the README has the adb command.
-                    }
-                }
-            }
-        }
-        column.addView(mainSwitch)
-
-        column.addView(text("Features (switch on the ones you need)", 20f, bold = true).apply {
-            setPadding(0, pad / 2, 0, pad / 4)
-        })
-        for ((key, label) in NavAccessibilityService.FEATURES) {
-            val featureSwitch = Switch(this).apply {
-                text = label
-                textSize = 18f
-                setTextColor(Color.WHITE)
-                setPadding(0, pad / 4, 0, pad / 4)
-                isChecked = prefs.getBoolean(NavAccessibilityService.FEATURE_PREFIX + key, true)
-                setOnCheckedChangeListener { _, checked ->
-                    prefs.edit()
-                        .putBoolean(NavAccessibilityService.FEATURE_PREFIX + key, checked)
-                        .apply()
-                }
-            }
-            featureSwitches[key] = featureSwitch
-            column.addView(featureSwitch)
-        }
-
-        val open = Button(this).apply {
-            text = "Open Accessibility settings"
-            setOnClickListener {
-                try {
-                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                } catch (e: ActivityNotFoundException) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "This device has no Accessibility settings screen. See the README for the adb command.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            }
-        }
-        column.addView(open)
+        buildHeader(page)
+        buildStatusCard(page)
+        buildAppearanceCard(page)
+        buildButtonsCard(page)
+        buildBehaviourCard(page)
+        buildFooter(page)
 
         setContentView(ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#121212"))
-            addView(column)
+            setBackgroundColor(bg)
+            isFillViewport = true
+            addView(page)
         })
     }
 
     override fun onResume() {
         super.onResume()
-        // The power icon on the bubble can change this setting while the app is closed.
-        val prefs = getSharedPreferences(NavAccessibilityService.PREFS, MODE_PRIVATE)
-        mainSwitch.isChecked = prefs.getBoolean(NavAccessibilityService.KEY_ENABLED, true)
+        mainSwitch.isChecked = prefs.getBoolean(Prefs.ENABLED, true)
+        refreshStatus()
+    }
 
-        if (isServiceEnabled()) {
-            status.text = "Accessibility service: ON"
-            status.setTextColor(Color.parseColor("#66BB6A"))
-        } else {
-            status.text = "Accessibility service: OFF (turn it on in Accessibility settings)"
-            status.setTextColor(Color.parseColor("#FFA726"))
+    // ---------- sections ----------
+
+    private fun buildHeader(parent: LinearLayout) {
+        val theme = Themes.get(prefs.getInt(Prefs.THEME, 0))
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(24), dp(22), dp(24))
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, theme.bubble)
+                .apply { cornerRadius = dp(24).toFloat() }
+        }
+        header.addView(label("Floating Nav", 30f, Color.WHITE, bold = true))
+        header.addView(
+            label(
+                "A floating bubble with the buttons you choose. Click it and they slide out. Drag it to move it.",
+                15f, 0xFFFFFFFF.toInt()
+            ).apply { alpha = 0.92f; setPadding(0, dp(6), 0, 0) }
+        )
+        parent.addView(header, spaced())
+    }
+
+    private fun buildStatusCard(parent: LinearLayout) {
+        val card = card()
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        statusDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(12), dp(12)).apply { rightMargin = dp(10) }
+        }
+        statusText = label("", 16f, Color.WHITE, bold = true)
+        row.addView(statusDot)
+        row.addView(statusText)
+        card.addView(row)
+
+        card.addView(
+            label(
+                "The bubble only shows while Floating Nav is switched on in Android's Accessibility settings.",
+                13f, muted
+            ).apply { setPadding(0, dp(8), 0, dp(12)) }
+        )
+        card.addView(pill("Open Accessibility settings") { openAccessibility() })
+
+        mainSwitch = Switch(this).apply {
+            text = "Show floating button"
+            textSize = 17f
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(16), 0, 0)
+            isChecked = prefs.getBoolean(Prefs.ENABLED, true)
+            setOnCheckedChangeListener { view, checked ->
+                if (!view.isPressed) return@setOnCheckedChangeListener // ignore changes made by the code
+                prefs.edit().putBoolean(Prefs.ENABLED, checked).apply()
+                if (checked && !isServiceEnabled()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Turn Floating Nav on in Accessibility settings first.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    openAccessibility()
+                }
+            }
+        }
+        card.addView(mainSwitch)
+        parent.addView(card, spaced())
+    }
+
+    private fun buildAppearanceCard(parent: LinearLayout) {
+        val card = card()
+        card.addView(sectionTitle("Look"))
+
+        card.addView(label("Colour theme", 14f, Color.WHITE).apply { setPadding(0, 0, 0, dp(8)) })
+        val strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        swatches.clear()
+        Themes.ALL.forEachIndexed { index, theme ->
+            val swatch = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { rightMargin = dp(10) }
+                contentDescription = theme.name
+                isFocusable = true
+                isClickable = true
+                setOnClickListener {
+                    prefs.edit().putInt(Prefs.THEME, index).apply()
+                    paintSwatches()
+                }
+            }
+            swatches.add(swatch)
+            strip.addView(swatch)
+        }
+        paintSwatches()
+        card.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(strip)
+        })
+
+        card.addView(slider("Bubble size", Prefs.SIZE, 36, 96, Prefs.DEF_SIZE, " dp"))
+        card.addView(slider("How much hides off the edge", Prefs.HIDDEN, 0, 80, Prefs.DEF_HIDDEN, " %"))
+        card.addView(slider("Bubble opacity (when resting)", Prefs.OPACITY, 20, 100, Prefs.DEF_OPACITY, " %"))
+        card.addView(slider("Button size", Prefs.BTN, 28, 64, Prefs.DEF_BTN, " dp"))
+        parent.addView(card, spaced())
+    }
+
+    private fun buildButtonsCard(parent: LinearLayout) {
+        val card = card()
+        card.addView(sectionTitle("Buttons"))
+        card.addView(
+            label("Switch on the ones you want in the bubble.", 13f, muted)
+                .apply { setPadding(0, 0, 0, dp(6)) }
+        )
+        for (feature in Prefs.FEATURES) {
+            if (!feature.supported) continue
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, dp(6))
+            }
+            row.addView(ImageView(this).apply {
+                setImageResource(feature.icon)
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(12) }
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(0xFF2A2F3E.toInt())
+                }
+            })
+            row.addView(Switch(this).apply {
+                text = feature.label
+                textSize = 16f
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                isChecked = Prefs.featureOn(prefs, feature)
+                setOnCheckedChangeListener { view, checked ->
+                    if (!view.isPressed) return@setOnCheckedChangeListener
+                    prefs.edit().putBoolean(Prefs.FEATURE_PREFIX + feature.key, checked).apply()
+                }
+            })
+            card.addView(row)
+        }
+        parent.addView(card, spaced())
+    }
+
+    private fun buildBehaviourCard(parent: LinearLayout) {
+        val card = card()
+        card.addView(sectionTitle("Behaviour"))
+        card.addView(slider("Animation speed", Prefs.SPEED, 50, 200, Prefs.DEF_SPEED, " %"))
+        card.addView(toggleRow("Close the buttons after pressing one", Prefs.AUTO_CLOSE, false))
+        card.addView(toggleRow("Gentle breathing animation", Prefs.BREATHE, true))
+        card.addView(toggleRow("Remember where I put the bubble", Prefs.REMEMBER, true))
+        parent.addView(card, spaced())
+    }
+
+    private fun buildFooter(parent: LinearLayout) {
+        parent.addView(pill("Reset all settings", secondary = true) {
+            prefs.edit().clear().putBoolean(Prefs.ENABLED, true).apply()
+            recreate()
+        }, spaced())
+        parent.addView(
+            label(
+                "Back, Home, Recents and the other system buttons use Android's accessibility actions. " +
+                    "This app never reads what is on your screen.",
+                12f, muted
+            ).apply { gravity = Gravity.CENTER; setPadding(dp(8), dp(4), dp(8), 0) }
+        )
+    }
+
+    // ---------- building blocks ----------
+
+    private fun spaced(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(18), dp(16), dp(18), dp(16))
+        background = GradientDrawable().apply {
+            setColor(cardColor)
+            cornerRadius = dp(20).toFloat()
+        }
+    }
+
+    private fun label(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+        this.text = text
+        textSize = size
+        setTextColor(color)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+    }
+
+    private fun sectionTitle(text: String) = label(text.uppercase(), 12f, muted, bold = true).apply {
+        letterSpacing = 0.12f
+        setPadding(0, 0, 0, dp(10))
+    }
+
+    private fun pill(text: String, secondary: Boolean = false, onClick: () -> Unit): TextView {
+        val theme = Themes.get(prefs.getInt(Prefs.THEME, 0))
+        return TextView(this).apply {
+            this.text = text
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(13), dp(16), dp(13))
+            isClickable = true
+            isFocusable = true
+            background = if (secondary) {
+                GradientDrawable().apply {
+                    setColor(0xFF262B3A.toInt())
+                    cornerRadius = dp(26).toFloat()
+                }
+            } else {
+                GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, theme.bubble)
+                    .apply { cornerRadius = dp(26).toFloat() }
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun slider(title: String, key: String, min: Int, max: Int, def: Int, unit: String): View {
+        val value = prefs.getInt(key, def).coerceIn(min, max)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(16), 0, 0)
+        }
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val name = label(title, 14f, Color.WHITE).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val shown = label("$value$unit", 14f, muted, bold = true)
+        head.addView(name)
+        head.addView(shown)
+        box.addView(head)
+        box.addView(SeekBar(this).apply {
+            this.max = max - min
+            progress = value - min
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                    val v = progress + min
+                    shown.text = "$v$unit"
+                    if (fromUser) prefs.edit().putInt(key, v).apply()
+                }
+
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
+        })
+        return box
+    }
+
+    private fun toggleRow(title: String, key: String, def: Boolean): View = Switch(this).apply {
+        text = title
+        textSize = 16f
+        setTextColor(Color.WHITE)
+        setPadding(0, dp(14), 0, dp(2))
+        isChecked = prefs.getBoolean(key, def)
+        setOnCheckedChangeListener { view, checked ->
+            if (!view.isPressed) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(key, checked).apply()
+        }
+    }
+
+    private fun paintSwatches() {
+        val selected = prefs.getInt(Prefs.THEME, 0).coerceIn(0, Themes.ALL.size - 1)
+        swatches.forEachIndexed { index, view ->
+            view.background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, Themes.ALL[index].bubble
+            ).apply {
+                shape = GradientDrawable.OVAL
+                if (index == selected) setStroke(dp(3), Color.WHITE)
+            }
+        }
+    }
+
+    // ---------- accessibility service ----------
+
+    private fun openAccessibility() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(
+                this,
+                "This device has no Accessibility settings screen. See the README for the adb command.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun refreshStatus() {
+        val on = isServiceEnabled()
+        statusText.text = if (on) "Accessibility service is ON" else "Accessibility service is OFF"
+        statusDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(if (on) 0xFF4ADE80.toInt() else 0xFFFFA726.toInt())
         }
     }
 

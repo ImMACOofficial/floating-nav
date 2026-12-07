@@ -2,14 +2,13 @@
 
 A floating bubble for Android and Android TV, made for mouse use.
 
-- The bubble rests **half-hidden on the left or right screen edge**.
-- Click it and a smoothie-coloured pill of **icon buttons slides out sideways**:
-  Back, Home, Recents, Volume down, Volume up and Power.
-- Drag the bubble anywhere; it snaps to the nearest edge with a springy motion.
-- The **Power** icon (or the "Show floating button" switch in the app) turns the bubble off.
-  Turn it back on from the Floating Nav app.
-- **Feature switches:** in the app, switch each button (Back, Home, Recent apps, Volume down, Volume up, Power) on or off.
-  Only the ones you switch on appear in the bubble.
+- The bubble rests partly hidden on the left or right screen edge. Click it and the icon buttons slide out sideways.
+- Drag the bubble anywhere; it snaps to the nearest edge and remembers where you left it.
+- Everything is adjustable in the app: **colour theme, bubble size, how much hides off the edge, opacity,
+  button size, animation speed**, auto-close and more.
+- Pick the buttons you want: Back, Home, Recents, Notifications, Quick settings, Screenshot, Lock screen,
+  Power menu, Play/pause, Mute, Volume down/up, Android settings and Hide.
+- The **Hide** button (or the "Show floating button" switch in the app) turns the bubble off.
 
 ## Get the APK
 
